@@ -1,85 +1,69 @@
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, Response
-import httpx
-from security.regex_engine import regex_check
-from database.logger import setup_database, log_attack, get_recent_logs
+"""
+MVP web app: a small FastAPI service exposing the WAF pipeline as an
+HTTP API, plus a single-page dashboard for live demo purposes.
 
-BACKEND_URL = "http://localhost:8000"
+Run: uvicorn app.main:app --reload --port 8000
+Then open http://127.0.0.1:8000
+"""
 
-client = httpx.AsyncClient()
+from pathlib import Path
 
-@asynccontextmanager
+from fastapi import FastAPI, BackgroundTasks
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
-async def lifespan(app: FastAPI):
-    setup_database()
-    yield
-    await client.aclose()
-app = FastAPI(lifespan=lifespan)
+from security.waf_pipeline import process_request, async_review_pass_request, Policy
+from database import logger
 
- 
+app = FastAPI(title="WAF MVP")
 
-def ai_check(url: str) -> bool:
-    """
-    Placeholder for AI/ML-based anomaly detection.
-    Will be imported from security.ai_engine in Day 3.
-    """
-    return True
+logger.init_db()
+
+TEMPLATE_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 
 
-async def forward_request(request: Request, method:str):
-    url = str(request.url)
-    body = await request.body()
-    payload = body.decode("utf-8", errors ="ignore")
-    ip_address = request.client.host if request.client else "Unknown IP"
-    if not regex_check(url, payload):
-        log_attack(ip_address, url, payload, "Regex")
-        return Response(content="Forbidden: blocked by WAF (Regex)", status_code = 403)
-    if not ai_check(url):
-        return Response(content="Forbidden: blocked by WAF (AI)", status_code = 403)
-
-    target_url = f"{BACKEND_URL}/{request.url.path}"
-    if request.url.query: 
-        target_url+= f"?{request.url.query}"
-    headers= dict(request.headers)
-    headers.pop("host",None)
-
-    try:
-        if method == "GET":
-            resp = await client.get(target_url, headers=headers)
-        else:
-            resp = await client.post(target_url, headers=headers, content=body)
-    except httpx.RequestError as exc:
-        return Response(content=f"Bad Gateway: Backend server unavailable. Details: {exc}", status_code=502)
-    return Response(
-        content=resp.content,
-        status_code = resp.status_code,
-        headers=dict(resp.headers)
-    ) 
-@app.get("/admin/logs")
-async def view_logs():
-  
-    logs = get_recent_logs(limit=20)
-    return {
-        "status": "success",
-        "total_logs": len(logs),
-        "data": logs
-    }
+class CheckRequest(BaseModel):
+    request_text: str
+    source_ip: str | None = None
+    policy: str = "permissive"
 
 
-@app.get("/{full_path:path}")
-async def proxy_get(full_path: str, request: Request):
-    return await forward_request(request, "GET")
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return TEMPLATE_PATH.read_text()
 
 
-@app.post("/{full_path:path}")
-async def proxy_post(full_path: str, request: Request):
-    return await forward_request(request, "POST")
+@app.post("/api/check")
+def check(payload: CheckRequest, background_tasks: BackgroundTasks):
+    result = process_request(payload.request_text, policy=payload.policy, source_ip=payload.source_ip)
+    logger.log_verdict(payload.request_text, result)
+
+    # If this landed in the async-review pool, run the review in the
+    # background -- the response to THIS request has already been
+    # decided (result["verdict"]), the async review can only affect
+    # future requests from the same source_ip.
+    if result["sampled_for_async_review"]:
+        background_tasks.add_task(_run_async_review, payload.request_text, result)
+
+    return result
 
 
+def _run_async_review(raw_text, result):
+    review = async_review_pass_request(result["decoded_text"], source_ip=result["source_ip"])
+    logger.log_verdict(raw_text, {**result, "xgb_score": review["score"]}, is_async_review=True)
 
 
+@app.get("/api/logs")
+def logs(limit: int = 25):
+    return logger.recent_logs(limit)
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8080, reload=True)
 
+@app.get("/api/stats")
+def stats():
+    return logger.verdict_counts()
+
+
+@app.get("/api/blocked-ips")
+def blocked_ips():
+    from security.waf_pipeline import _blocked_ips
+    return {"blocked_ips": sorted(_blocked_ips)}

@@ -1,35 +1,31 @@
-# =========================
-# Python & Virtual Env
-# =========================
-venv/
+# --- Python ---
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
 
-# =========================
-# Databases & Logs
-# =========================
-*.db
-*.sqlite3
-*.log
+# --- Virtual environment ---
+venv/
+.venv/
+env/
 
-# =========================
-# Machine Learning (Phase 2)
-# =========================
-*.pkl
-*.joblib
-*.csv
-datasets/
+# --- Environment / secrets ---
+.env
+.env.*
 
-# =========================
-# OS & IDE Files
-# =========================
-.DS_Store
+# --- Runtime-generated ---
+waf_logs.db
+*.db-journal
+
+# --- Editor / OS cruft ---
 .vscode/
 .idea/
+*.swp
+.DS_Store
+Thumbs.db
 
-# =========================
-# Secrets & Configs
-# =========================
-.env
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+ 

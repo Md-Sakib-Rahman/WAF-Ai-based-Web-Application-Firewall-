@@ -1,76 +1,103 @@
+"""
+Phase A deliverable: regex routing layer.
+
+Decides, for a given request text, which of four verdicts it gets:
+
+    BLOCK        - matched rulebook A (high confidence, act immediately)
+    UNCERTAIN_B  - matched rulebook B (medium confidence, send to XGBoost)
+    UNCERTAIN_C  - matched rulebook C (weak signal, send to XGBoost)
+    PASS         - matched nothing
+
+Rulebook A is checked first and short-circuits: if a request is
+confidently an attack, there's no reason to keep evaluating weaker
+rulebooks. Same logic for B before C.
+
+This module is intentionally the ONLY place that knows about the
+rulebook precedence order (A > B > C). Downstream code (waf_pipeline.py
+in Phase B) should call route_request() and not reach into the
+rulebooks directly.
+"""
+
 import re
-import urllib.parse
-import html
-import unicodedata
 
-# FIX: Restored \s inside the column-list group. The previous {1,200} bound
-# removed whitespace entirely, which broke matching on real payloads like
-# "SELECT username, password FROM users" (space after comma). The {1,200}
-# cap is what prevents ReDoS, not the character exclusion — so \s is safe
-# to keep as long as the bound stays in place.
-#
-# FIX: NoSQL operators ($ne, $gt, etc.) were matching as unanchored substrings,
-# causing false positives on words like "$new_user" or "$next_page". Added a
-# lookahead requiring a JSON-like delimiter to follow.
-SQLI_PATTERN = re.compile(
-    r"(?i)(union[\s\/\*]+select"
-    r"|select[\s\/\*]+(?:ALL|DISTINCT|\*|[\w_,\s]{1,200})[\s\/\*]+from"
-    r"|insert[\s\/\*]+into"
-    r"|update[\s\/\*]+[\w_]+\s+set"
-    r"|delete[\s\/\*]+from"
-    r"|drop\s+table"
-    r"|'?[\s]*OR[\s]*\w+\s*=\s*\w+"
-    r"|--\s?$"
-    r"|;\s*(?:waitfor\s+delay|sleep|benchmark|pg_sleep)"
-    r"|\$(?:where|ne|gt|lt|regex)(?=[\"\s:,)]))"
-)
-
-XSS_PATTERN = re.compile(
-    r"(?i)(<script|<svg|<iframe|<img|<style"
-    r"|javascript:|vbscript:|data:text\/html"
-    r"|on[a-z]+\s*=|eval\s*\(|alert\s*\()"
-)
+from security.rulebooks import rulebook_a, rulebook_b, rulebook_c
 
 
-def decode_payload(payload: str, max_depth: int = 3) -> str:
+def _compile_rules(rules):
+    """Pre-compile a rulebook's patterns once at import time.
+
+    Returns a list of (rule_id, compiled_pattern, category) tuples.
+    Compiling once here avoids re-compiling the same regex on every
+    single request, which matters once this is on a hot path.
     """
-    Recursively decodes URL and HTML entity encoding to expose obfuscated
-    payloads, then normalizes Unicode (NFKC) to collapse homoglyph/fullwidth
-    tricks (e.g. full-width <script> characters) into their ASCII equivalents.
+    compiled = []
+    for rule in rules:
+        compiled.append(
+            (rule["id"], re.compile(rule["pattern"], re.IGNORECASE), rule["category"])
+        )
+    return compiled
+
+
+_COMPILED_A = _compile_rules(rulebook_a.RULES)
+_COMPILED_B = _compile_rules(rulebook_b.RULES)
+_COMPILED_C = _compile_rules(rulebook_c.RULES)
+
+
+def _find_matches(text, compiled_rules):
+    """Return every rule in compiled_rules that matches text.
+
+    Deliberately does NOT stop at the first match — Phase C's
+    clustering/logging benefits from knowing every rule that fired,
+    not just the first one, when a request is later reviewed.
     """
-    decoded = payload
-    for _ in range(max_depth):
-        unescaped = html.unescape(decoded)
-        unquoted = urllib.parse.unquote(unescaped)
-
-        if unquoted == decoded:
-            break
-        decoded = unquoted
-
-    return unicodedata.normalize("NFKC", decoded)
+    matches = []
+    for rule_id, pattern, category in compiled_rules:
+        if pattern.search(text):
+            matches.append({"rule_id": rule_id, "category": category})
+    return matches
 
 
-def regex_check(url: str, payload: str) -> bool:
+def route_request(text):
+    """Classify a single request body/query string.
+
+    Args:
+        text: the raw request text to evaluate (e.g. decoded query
+            string, POST body, or a normalized combination — that
+            normalization decision belongs to whatever calls this,
+            not to this module).
+
+    Returns:
+        dict with keys:
+            verdict   - "BLOCK" | "UNCERTAIN_B" | "UNCERTAIN_C" | "PASS"
+            rulebook  - "A" | "B" | "C" | None
+            matches   - list of {"rule_id", "category"} dicts that fired
     """
-    Checks the URL and payload against known malicious regex patterns.
-    Returns True if safe, False if malicious.
-    """
-    # ReDoS / oversized-request guard: checked on raw combined length before
-    # any decoding or regex work happens.
-    if len(url) + len(payload) > 10000:
-        print("[!] Regex Block: Total request too large (ReDoS/Buffer Overflow protection)")
-        return False
+    if text is None:
+        text = ""
 
-    decoded_url = decode_payload(url)
-    decoded_payload = decode_payload(payload)
-    target_string = decoded_url + " " + decoded_payload
+    a_matches = _find_matches(text, _COMPILED_A)
+    if a_matches:
+        return {"verdict": "BLOCK", "rulebook": "A", "matches": a_matches}
 
-    if SQLI_PATTERN.search(target_string):
-        print("[!] Regex Block: SQL/NoSQL Injection detected!")
-        return False
+    b_matches = _find_matches(text, _COMPILED_B)
+    if b_matches:
+        return {"verdict": "UNCERTAIN_B", "rulebook": "B", "matches": b_matches}
 
-    if XSS_PATTERN.search(target_string):
-        print("[!] Regex Block: Cross-Site Scripting (XSS) detected!")
-        return False
+    c_matches = _find_matches(text, _COMPILED_C)
+    if c_matches:
+        return {"verdict": "UNCERTAIN_C", "rulebook": "C", "matches": c_matches}
 
-    return True
+    return {"verdict": "PASS", "rulebook": None, "matches": []}
+
+
+if __name__ == "__main__":
+    # Quick manual sanity check — not a substitute for the eval script.
+    samples = [
+        "username=admin&password=hunter2",
+        "id=1 UNION SELECT username, password FROM users",
+        "comment=<script>alert(document.cookie)</script>",
+        "file=../../../etc/passwd",
+        "search=O'Brien's Pub",
+    ]
+    for s in samples:
+        print(f"{s!r:70} -> {route_request(s)}")

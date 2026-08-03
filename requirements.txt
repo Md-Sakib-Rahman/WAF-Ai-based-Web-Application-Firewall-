@@ -1,0 +1,18 @@
+ 
+# --- ML / scoring engine ---
+xgboost==3.3.0
+scikit-learn==1.8.0
+scipy==1.17.1
+numpy==2.4.4
+joblib==1.5.3
+
+# --- data handling (evaluation scripts) ---
+pandas==3.0.2
+
+# --- web app ---
+fastapi==0.141.1
+uvicorn==0.52.1
+pydantic==2.13.4
+
+# --- testing (only needed if you use FastAPI's TestClient) ---
+httpx==0.28.1
